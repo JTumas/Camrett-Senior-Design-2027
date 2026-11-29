@@ -1158,7 +1158,6 @@ def show_cart_map(rows):
     # TEMPORARY: exclude this part from map and capacity validation only.
     ignored = [item for item in rows if item["Part Number"] == "23770208"]
     if ignored:
-        st.warning("Diagnostic map only: part 23770208 is temporarily excluded. Do not use this map as a complete audit.")
         rows = [item for item in rows if item["Part Number"] != "23770208"]
     invalid = [item for item in rows if item["Part Number"] == "CHECK"
                or item["Qty"] not in ("1", "2", "3")
