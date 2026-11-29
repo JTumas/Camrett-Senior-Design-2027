@@ -1,5 +1,7 @@
 
 import io
+import platform
+import shutil
 import base64
 import json
 import tempfile
@@ -25,13 +27,20 @@ from pytesseract import Output
 FOLDER = Path(__file__).resolve().parent
 
 PARTS_FILE = FOLDER / "Part Numbers.xlsx"
-LEFT_IMAGE = FOLDER / "Left Side.png"
+LEFT_IMAGE = FOLDER / "Left Side.PNG"
 RIGHT_IMAGE = FOLDER / "Right Side.png"
 FRONT_IMAGE = FOLDER / "Front View.png"
 
-pytesseract.pytesseract.tesseract_cmd = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-)
+# Locate Tesseract on both local Windows and Linux cloud hosts.
+if platform.system() == "Windows":
+    windows_tesseract = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+    pytesseract.pytesseract.tesseract_cmd = (
+        shutil.which("tesseract") or str(windows_tesseract)
+    )
+else:
+    pytesseract.pytesseract.tesseract_cmd = (
+        shutil.which("tesseract") or "/usr/bin/tesseract"
+    )
 
 st.set_page_config(
     page_title="Camrett Cart Audit",
