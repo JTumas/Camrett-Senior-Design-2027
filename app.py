@@ -31,6 +31,9 @@ LEFT_IMAGE = FOLDER / "Left Side.PNG"
 RIGHT_IMAGE = FOLDER / "Right Side.png"
 FRONT_IMAGE = FOLDER / "Front View.png"
 
+# Retired 208 part: never place it on the map or treat it as a valid OCR correction.
+DISCONTINUED_PARTS = {"78815208", "23770208"}
+
 # Locate Tesseract on both local Windows and Linux cloud hosts.
 if platform.system() == "Windows":
     windows_tesseract = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
@@ -129,6 +132,9 @@ def load_master(path):
                 else str(raw).strip()
             )
 
+            if number in DISCONTINUED_PARTS:
+                continue
+
             locations = {1: [], 2: [], 3: []}
 
             for col, sequence in position_columns.items():
@@ -161,6 +167,9 @@ def load_master(path):
 
 def match_part(number, master):
     number = str(number).strip()
+
+    if number in DISCONTINUED_PARTS:
+        return "CHECK", "review"
 
     if number in master:
         return number, "exact"
@@ -418,15 +427,39 @@ def read_cell(cell, kind):
     return digits if digits in ("1", "2", "3") else "CHECK"
 
 
+def quantity_glyph(cell):
+    """Return normalized isolated ink; None when a single digit is not clear."""
+    if cell.size == 0 or cell.ndim != 3:
+        return None
+    gray = cv2.cvtColor(cell, cv2.COLOR_RGB2GRAY)
+    _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    _, _, regions, _ = cv2.connectedComponentsWithStats(ink, 8)
+    height, width = gray.shape
+    regions = [
+        (int(x), int(y), int(w), int(h), int(area))
+        for x, y, w, h, area in regions[1:]
+        if 3 <= w <= width * .5 and 10 <= h <= height * .85
+        and y >= 2 and area >= 20
+    ]
+    if not regions:
+        return None
+    x, y, w, h, area = max(regions, key=lambda r: r[4])
+    return cv2.resize(ink[y:y+h, x:x+w], (16, 32), interpolation=cv2.INTER_NEAREST)
+
+
 # -----------------------------------------
 # PROCESS PICK SHEET
 # -----------------------------------------
 
 @st.cache_data(show_spinner=False)
-def process_sheet(file_bytes):
-    photo = ImageOps.exif_transpose(
-        Image.open(io.BytesIO(file_bytes))
-    ).convert("RGB")
+def process_sheet(file_bytes, valid_part_numbers=()):
+    uploaded_photo = Image.open(io.BytesIO(file_bytes))
+    photo = ImageOps.exif_transpose(uploaded_photo).convert("RGB")
+    # For upright originals, preserve the native JPEG in the full-page OCR:
+    # saving it as an intermediate PNG can lose recognition on shadowed rows.
+    full_ocr_photo = uploaded_photo if uploaded_photo.getexif().get(274, 1) == 1 else photo
+
+    known_parts = set(valid_part_numbers) - DISCONTINUED_PARTS
 
     scale = min(
         1.0,
@@ -487,19 +520,83 @@ def process_sheet(file_bytes):
         enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
         words = header_words(Image.fromarray(enhanced))
 
-    headers = sorted(
-        (words["top"][i], words["left"][i], words["width"][i])
-        for i, word in enumerate(words["text"])
-        if "quantity" in word.lower()
-    )
-    part_headers = [
-        (words["top"][i], words["left"][i] + words["width"][i] / 2)
-        for i, word in enumerate(words["text"])
-        if "partnumber" in re.sub(r"[^a-z]", "", word.lower())
-    ]
-    part_x = int(np.median([x for _, x in part_headers])) if part_headers else int(width * .315)
+    # Detect each printed parts table independently. Do not rely on just the
+    # "Quantity" heading: glare, folds, and low light can obscure it while
+    # "Partnumber", "Pickup location", or "Position" remain legible.
+    heading_tokens = []
+    all_part_centers = []
+    all_qty_centers = []
+    for i, word in enumerate(words["text"]):
+        label = re.sub(r"[^a-z]", "", word.lower())
+        kind = None
+        if "partnumber" in label or "partnum" in label:
+            kind = "part"
+        elif "quantity" in label or label == "qty":
+            kind = "quantity"
+        elif "pickup" in label:
+            kind = "pickup"
+        elif "position" in label:
+            kind = "position"
+        if kind is None:
+            continue
+        y = int(words["top"][i])
+        center = float(words["left"][i] + words["width"][i] / 2)
+        heading_tokens.append((y, kind, center))
+        if kind == "part":
+            all_part_centers.append(center)
+        if kind == "quantity":
+            all_qty_centers.append(center)
+
+    default_part_center = int(np.median(all_part_centers)) if all_part_centers else int(width * .345)
+    default_qty_center = int(np.median(all_qty_centers)) if all_qty_centers else int(width * .74)
+
+    # Headings in one row may be shifted vertically on folded paper.
+    heading_tokens.sort()
+    clusters = []
+    tolerance = max(24, int(height * .032))
+    for token in heading_tokens:
+        if clusters and token[0] - min(t[0] for t in clusters[-1]) <= tolerance:
+            clusters[-1].append(token)
+        else:
+            clusters.append([token])
+
+    headers = []
+    for cluster in clusters:
+        by_kind = {kind: (y, center) for y, kind, center in cluster}
+        # Prefer the most reliable printed part-number heading for the
+        # y-coordinate; other headings rescue an unreadable part heading.
+        anchor = next((by_kind[k][0] for k in ("part", "quantity", "pickup", "position") if k in by_kind), None)
+        if anchor is None:
+            continue
+        part_center = int(by_kind.get("part", (anchor, default_part_center))[1])
+        qty_center = int(by_kind.get("quantity", (anchor, default_qty_center))[1])
+        headers.append((anchor, part_center, qty_center))
+
+    headers.sort(key=lambda row: row[0])
     sequences = []
+    quantity_crops = []
     preview = rgb.copy()
+
+    # Full-page recognition is the second OCR pass. It often handles lines
+    # crossing a cell better than OCR of tiny cropped cells alone.
+    full_data = header_words(full_ocr_photo)
+    page_numbers = []
+    for i, word in enumerate(full_data["text"]):
+        digits = re.sub(r"\D", "", word)
+        if len(digits) != 8:
+            continue
+        try:
+            confidence = float(full_data["conf"][i])
+        except (TypeError, ValueError):
+            confidence = -1
+        if confidence < 45:
+            continue
+        page_numbers.append((
+            digits,
+            scale * (full_data["left"][i] + full_data["width"][i] / 2),
+            scale * (full_data["top"][i] + full_data["height"][i] / 2),
+            confidence
+        ))
 
     def local_borders(header_y, center, end_y):
         # Sample several narrow strips near the detected column. This avoids relying on the far-right edge.
@@ -512,15 +609,12 @@ def process_sheet(file_bytes):
                 candidates.append(borders)
         return candidates
 
-    for index, (header_y, qty_x, qty_width) in enumerate(headers):
-        end_y = headers[index + 1][0] - 15 if index + 1 < len(headers) else height * .80
-        qty_center = int(qty_x + qty_width / 2)
-        nearest_part = min(part_headers, key=lambda p: abs(p[0] - header_y), default=None)
-        current_part_x = part_x
+    for index, (header_y, current_part_x, qty_center) in enumerate(headers):
+        # A one-sided sheet can contain all three sequences. In particular,
+        # the final table must be allowed to extend almost to the bottom
+        # of the photograph (the former 80% cutoff clipped Sequence 3).
+        end_y = headers[index + 1][0] - 12 if index + 1 < len(headers) else height - max(8, int(height * .018))
         part_header_y = header_y
-        if nearest_part and abs(nearest_part[0] - header_y) < height * .06:
-            part_header_y, current_part_x = nearest_part
-            current_part_x = int(current_part_x)
 
         borders = find_table_rows(header_y, right_lines, end_y)
         part_borders = align_rows(borders, part_lines)
@@ -544,22 +638,78 @@ def process_sheet(file_bytes):
                     adaptive = True
         if not borders and not pairs:
             sequences.append([])
+            quantity_crops.append([])
             continue
 
         rows = []
+        table_qty_crops = []
         if not adaptive:
-            current_part_x = part_x
+            current_part_x = default_part_center
         half_width = 65 if adaptive else 78
         for i in range(min(len(part_borders), len(qty_borders)) - 1):
             pa, pb = part_borders[i:i+2]
             qa, qb = qty_borders[i:i+2]
             part_crop = rgb[max(0,pa+3):pb-3, max(0,current_part_x-half_width):min(width,current_part_x+half_width)]
             qty_crop = rgb[max(0,qa+3):qb-3, max(0,qty_center-33):min(width,qty_center+33)]
-            rows.append({"Part Number": read_cell(part_crop, "part"), "Quantity": read_cell(qty_crop, "quantity")})
+            part_value = read_cell(part_crop, "part")
+            # Match candidate words to THIS row and part-number column,
+            # rather than assuming the entire photo contains just one table.
+            observations = [
+                (value, confidence)
+                for value, x, y, confidence in page_numbers
+                if pa - 5 <= y <= pb + 5
+                and abs(x - current_part_x) <= 110
+            ]
+            candidates = sorted(observations, key=lambda item: item[1], reverse=True)
+            exact = [value for value, confidence in candidates if value in known_parts]
+            if part_value in known_parts:
+                if exact and exact[0] != part_value:
+                    # A strongly recognized full-page word is usually better
+                    # than a crop crossed by a curved table border.
+                    # Lower-confidence conflicts still require review.
+                    high_confidence = next((confidence for value, confidence in candidates if value == exact[0]), -1)
+                    part_value = exact[0] if high_confidence >= 93 else "CHECK"
+            elif exact:
+                part_value = exact[0]
+            elif candidates and candidates[0][1] >= 85 and part_value == "CHECK":
+                # Unknown parts are still reviewed by the master-list validator.
+                part_value = candidates[0][0]
+
+            table_qty_crops.append(qty_crop)
+            rows.append({"Part Number": part_value, "Quantity": read_cell(qty_crop, "quantity")})
         for x, boundaries in ((current_part_x, part_borders), (qty_center, qty_borders)):
             for y in boundaries:
                 cv2.line(preview, (max(0,x-25),y), (min(width-1,x+25),y), (255,0,0),2)
         sequences.append(rows)
+        quantity_crops.append(table_qty_crops)
+
+    # On a creased page the quantity digit can drift horizontally out of the
+    # center of its crop. Match the isolated shape ONLY against confidently
+    # recognized quantities from this same photo. Ambiguous matches remain CHECK.
+    examples = {"1": [], "2": [], "3": []}
+    unresolved = []
+    for rows, crops in zip(sequences, quantity_crops):
+        for row, crop in zip(rows, crops):
+            shape = quantity_glyph(crop)
+            if shape is None:
+                continue
+            if row["Quantity"] in examples:
+                examples[row["Quantity"]].append(shape)
+            else:
+                unresolved.append((row, shape))
+    for row, shape in unresolved:
+        scores = []
+        for value, templates in examples.items():
+            if templates:
+                score = min(float(np.mean(np.abs(shape.astype(np.float32) -
+                                                  template.astype(np.float32)))) / 255
+                            for template in templates)
+                scores.append((score, value))
+        scores.sort()
+        if scores and scores[0][0] <= 0.11 and (
+            len(scores) == 1 or scores[1][0] - scores[0][0] >= 0.05
+        ):
+            row["Quantity"] = scores[0][1]
 
     return sequences, preview
 
@@ -1155,10 +1305,6 @@ def show_interactive_views(slots, rows):
 # -----------------------------------------
 
 def show_cart_map(rows):
-    # TEMPORARY: exclude this part from map and capacity validation only.
-    ignored = [item for item in rows if item["Part Number"] == "23770208"]
-    if ignored:
-        rows = [item for item in rows if item["Part Number"] != "23770208"]
     invalid = [item for item in rows if item["Part Number"] == "CHECK"
                or item["Qty"] not in ("1", "2", "3")
                or item["Cart Position"] == "CHECK"]
@@ -1322,7 +1468,7 @@ if uploaded is not None:
     with st.spinner("Reading pick sheet images..."):
         for page_name, data in pages:
             try:
-                tables, preview = process_sheet(data)
+                tables, preview = process_sheet(data, tuple(sorted(master_parts)))
             except Exception as exc:
                 st.error(f"{page_name}: OCR failed: {exc}")
                 with cart_map_container:
@@ -1463,12 +1609,12 @@ if uploaded is not None:
                     row["Quantity"]
                 ).strip()
 
-                if part != "23770208" and part not in master_parts:
+                if part not in master_parts:
                     problems.append(
                         f"Row {i}: Invalid part number."
                     )
 
-                if part != "23770208" and qty not in ("1", "2", "3"):
+                if qty not in ("1", "2", "3"):
                     problems.append(
                         f"Row {i}: Check quantity."
                     )
